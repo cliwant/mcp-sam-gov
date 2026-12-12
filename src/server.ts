@@ -137,6 +137,97 @@ const SERVER_NAME = "mcp-sam-gov";
 // Keep in sync with package.json "version" (asserted at release; see CHANGELOG).
 const SERVER_VERSION = "1.17.0";
 
+type McpLogLevel = "debug" | "info";
+
+const MCP_LOG_LEVEL_WEIGHT: Record<McpLogLevel, number> = { debug: 10, info: 20 };
+
+let mcpLogLevel: McpLogLevel = "info";
+
+function configureMcpLogLevel(): void {
+  const configured = process.env.MCP_LOG_LEVEL?.trim().toLowerCase() || "info";
+  if (Object.hasOwn(MCP_LOG_LEVEL_WEIGHT, configured)) {
+    mcpLogLevel = configured as McpLogLevel;
+    return;
+  }
+  mcpLogLevel = "info";
+  console.error(
+    `[mcp-sam-gov] WARNING: invalid MCP_LOG_LEVEL '${configured}'; using info. Valid values: debug, info.`,
+  );
+}
+
+function logMcpEvent(
+  level: McpLogLevel,
+  event: string,
+  fields: Record<string, string | number | string[] | undefined>,
+): void {
+  if (MCP_LOG_LEVEL_WEIGHT[level] < MCP_LOG_LEVEL_WEIGHT[mcpLogLevel]) return;
+  console.error(
+    JSON.stringify({
+      time: new Date().toISOString(),
+      level,
+      event,
+      ...fields,
+    }),
+  );
+}
+
+const LOGGABLE_MCP_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "notifications/cancelled",
+  "notifications/progress",
+  "ping",
+  "tools/list",
+  "tools/call",
+  "resources/list",
+  "resources/read",
+  "resources/templates/list",
+  "prompts/list",
+  "prompts/get",
+  "logging/setLevel",
+]);
+
+function safeMcpHttpSummary(body: unknown): {
+  mcp_methods?: string[];
+  tool_names?: string[];
+} {
+  const messages = (Array.isArray(body) ? body : [body]).slice(0, 32);
+  const methods = new Set<string>();
+  const tools = new Set<string>();
+
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue;
+    const rpc = message as {
+      method?: unknown;
+      params?: { name?: unknown };
+    };
+    if (
+      typeof rpc.method === "string" &&
+      /^[A-Za-z0-9_./-]{1,80}$/.test(rpc.method)
+    ) {
+      methods.add(
+        LOGGABLE_MCP_METHODS.has(rpc.method) ? rpc.method : "other",
+      );
+    }
+    if (
+      rpc.method === "tools/call" &&
+      typeof rpc.params?.name === "string" &&
+      /^[A-Za-z0-9_.-]{1,120}$/.test(rpc.params.name)
+    ) {
+      tools.add(
+        TOOLS.some((tool) => tool.name === rpc.params?.name)
+          ? rpc.params.name
+          : "unknown",
+      );
+    }
+  }
+
+  return {
+    ...(methods.size > 0 ? { mcp_methods: [...methods].slice(0, 8) } : {}),
+    ...(tools.size > 0 ? { tool_names: [...tools].slice(0, 16) } : {}),
+  };
+}
+
 // ─── Tool input schemas (Zod) ────────────────────────────────────
 
 const SamSearchInput = z.object({
@@ -6719,6 +6810,7 @@ async function main() {
       `[mcp-sam-gov] loaded ${loadedFromEnvFile} key(s) from .env`,
     );
   }
+  configureMcpLogLevel();
 
   const sam = new SamGovClient({
     apiKey: process.env.SAM_GOV_API_KEY?.trim() || undefined,
@@ -6843,9 +6935,23 @@ async function main() {
 
     server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const { name, arguments: args } = req.params;
+      const startedAt = Date.now();
+      const knownEntry = TOOLS.find((tool) => tool.name === name);
+      const logToolCall = (
+        outcome: "success" | "error",
+        errorKind?: string,
+      ) => {
+        logMcpEvent("info", "mcp_tool_call", {
+          tool: knownEntry ? name : "unknown",
+          outcome,
+          duration_ms: Math.max(0, Date.now() - startedAt),
+          ...(errorKind ? { error_kind: errorKind } : {}),
+        });
+      };
+
       // Check if the tool exists but is not loaded in the current toolset profile.
-      const knownEntry = TOOLS.find((t) => t.name === name);
       if (knownEntry && !loadedToolNames.has(name)) {
+        logToolCall("error", "tool_not_loaded");
         // B3: suggest the union of current sets + the needed set, so the user's
         // existing profile is not silently dropped.
         const envelope = toolNotLoadedEnvelope(name, tsResult.sets);
@@ -6872,10 +6978,10 @@ async function main() {
         // `ok: true` to know the payload is in `data`, and read `_meta`
         // for completeness / provenance (see meta.ts).
         const envelope = { ok: true as const, data, _meta };
+        const text = JSON.stringify(envelope, null, 2);
+        logToolCall("success");
         return {
-          content: [
-            { type: "text" as const, text: JSON.stringify(envelope, null, 2) },
-          ],
+          content: [{ type: "text" as const, text }],
         };
       } catch (err) {
         // Structured error envelope. The agent can read `error.kind`
@@ -6891,6 +6997,7 @@ async function main() {
         // endpoint). Carries only tool + kind + version (no args/PII). The 429 and
         // invalid_input/not_found envelopes stay byte-identical (no `report`).
         feedback.maybeAttachReport(error, name, SERVER_VERSION);
+        logToolCall("error", error.kind);
         const envelope = { ok: false as const, error };
         return {
           content: [
@@ -6965,6 +7072,31 @@ async function startHttpServer(
   const allowedOrigins = parseCsvEnv(process.env.MCP_HTTP_ALLOWED_ORIGINS, []);
   const app = createMcpExpressApp({ host, allowedHosts });
   const sessions = new Map<string, HttpSession>();
+
+  // Debug-only request summaries help diagnose remote clients without recording
+  // headers, client addresses, JSON-RPC arguments, or tool results.
+  app.use((req, res, next) => {
+    if (mcpLogLevel !== "debug") {
+      next();
+      return;
+    }
+    const startedAt = Date.now();
+    const summary = safeMcpHttpSummary(req.body);
+    res.once("finish", () => {
+      logMcpEvent("debug", "mcp_http_request", {
+        http_method: ["GET", "POST", "DELETE", "OPTIONS", "HEAD"].includes(
+          req.method,
+        )
+          ? req.method
+          : "OTHER",
+        route: req.path === "/mcp" ? "/mcp" : "other",
+        status_code: res.statusCode,
+        duration_ms: Math.max(0, Date.now() - startedAt),
+        ...summary,
+      });
+    });
+    next();
+  });
 
   const findSession = (req: ExpressRequest, res: ExpressResponse): HttpSession | undefined => {
     const header = req.headers["mcp-session-id"];

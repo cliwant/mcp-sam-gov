@@ -12,6 +12,7 @@ RUN npm run build
 FROM node:24-bookworm-slim AS runtime
 
 ENV NODE_ENV=production \
+    MCP_LOG_LEVEL=info \
     MCP_TRANSPORT=http \
     MCP_HTTP_HOST=0.0.0.0 \
     MCP_HTTP_PORT=3000 \

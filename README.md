@@ -176,6 +176,8 @@ by the MCP endpoint. `.env` files are excluded from the Docker build context.
 
 ```dotenv
 MCP_HTTP_ALLOWED_HOSTS=mcp.example.com,localhost,127.0.0.1
+# Request/tool summaries are logged at info by default. Set debug for HTTP details.
+MCP_LOG_LEVEL=info
 # Optional Origin allowlist; browser clients also need CORS headers from the proxy.
 MCP_HTTP_ALLOWED_ORIGINS=https://client.example.com
 SAM_GOV_API_KEY=your-key
@@ -204,6 +206,16 @@ by client. To use HTTP without Docker, set `MCP_TRANSPORT=http` and configure
 default for local process-based clients. `MCP_HTTP_ALLOWED_ORIGINS` checks the
 request's Origin header; browser-based clients also require matching CORS
 headers from the reverse proxy.
+
+The server writes structured request logs to stderr, which Docker collects.
+`MCP_LOG_LEVEL` defaults to `info` and records each MCP tool call's tool name,
+success/error outcome, duration, and safe error category. Set it to `debug` to
+also record HTTP method, route, status, MCP method, and tool name. Neither level
+records tool arguments, results, request headers, or client IP addresses. View
+the records with `docker logs -f mcp-sam-gov`.
+
+To connect this private HTTP endpoint to ChatGPT or Dot without publishing it,
+see the [OpenAI Secure MCP Tunnel runbook](docs/openai-secure-mcp-tunnel-runbook.md).
 
 ---
 
