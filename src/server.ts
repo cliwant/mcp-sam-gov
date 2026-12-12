@@ -12,20 +12,25 @@
  *   - Continue        (continue config)
  *   - Gemini CLI      (~/.gemini/settings.json)
  *
- * Transport: stdio JSON-RPC. Auth: zero (pass SAM_GOV_API_KEY env
- * var to unlock higher SAM.gov rate limits + archives older than
- * ~12 months — optional).
+ * Transport: stdio by default, or optional Streamable HTTP for remote clients.
+ * Auth: none built in (pass SAM_GOV_API_KEY env var to unlock higher SAM.gov
+ * rate limits + archives older than ~12 months — optional).
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
+  isInitializeRequest,
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
+import { randomUUID } from "node:crypto";
+import type { Request as ExpressRequest, Response as ExpressResponse } from "express";
+import { z } from "zod/v3";
 import {
   SamGovClient,
   daysUntilResponse,
@@ -6778,133 +6783,317 @@ async function main() {
     serverInstructions = `${BASE_INSTRUCTIONS} ${parts.join(" ")}`;
   }
 
-  const server = new Server(
-    { name: SERVER_NAME, version: SERVER_VERSION },
-    {
-      capabilities: { tools: {}, resources: {} },
-      // Surfaced to the agent at initialize. Tells it how to route real-usage
-      // friction back to the project WITHOUT the server ever posting anything.
-      instructions: serverInstructions,
-    },
-  );
+  const createMcpServer = () => {
+    const server = new Server(
+      { name: SERVER_NAME, version: SERVER_VERSION },
+      {
+        capabilities: { tools: {}, resources: {} },
+        // Surfaced to the agent at initialize. Tells it how to route real-usage
+        // friction back to the project WITHOUT the server ever posting anything.
+        instructions: serverInstructions,
+      },
+    );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return {
-      tools: filterToolsFor(TOOLS, loadedToolNames).map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: zodToJsonSchema(t.inputSchema),
-        annotations: toolAnnotations(t.name),
-      })),
-    };
-  });
-
-  // ── MCP Resources: state & local data map ──────────────────────────────
-  const DATA_MAP_URI = "samgov://data-map/state-local";
-  const DATA_MAP_NAME = "State & local data map";
-  const DATA_MAP_DESCRIPTION =
-    "Jurisdiction → verified tool call → row count for every allowlisted state/local Socrata, CKAN, Tableau and Open Checkbook dataset.";
-
-  server.setRequestHandler(ListResourcesRequestSchema, async () => {
-    return {
-      resources: [
-        {
-          uri: DATA_MAP_URI,
-          name: DATA_MAP_NAME,
-          description: DATA_MAP_DESCRIPTION,
-          mimeType: "text/markdown",
-        },
-      ],
-    };
-  });
-
-  server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
-    const { uri } = req.params;
-    if (uri !== DATA_MAP_URI) {
-      throw new Error(`Unknown resource: ${uri}`);
-    }
-    return {
-      contents: [
-        {
-          uri: DATA_MAP_URI,
-          mimeType: "text/markdown",
-          text: renderDataMapMarkdown(),
-        },
-      ],
-    };
-  });
-  // ── end MCP Resources ──────────────────────────────────────────────────
-
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    const { name, arguments: args } = req.params;
-    // Check if the tool exists but is not loaded in the current toolset profile.
-    const knownEntry = TOOLS.find((t) => t.name === name);
-    if (knownEntry && !loadedToolNames.has(name)) {
-      // B3: suggest the union of current sets + the needed set, so the user's
-      // existing profile is not silently dropped.
-      const envelope = toolNotLoadedEnvelope(name, tsResult.sets);
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
-        content: [
+        tools: filterToolsFor(TOOLS, loadedToolNames).map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: zodToJsonSchema(t.inputSchema),
+          annotations: toolAnnotations(t.name),
+        })),
+      };
+    });
+
+    // ── MCP Resources: state & local data map ──────────────────────────────
+    const DATA_MAP_URI = "samgov://data-map/state-local";
+    const DATA_MAP_NAME = "State & local data map";
+    const DATA_MAP_DESCRIPTION =
+      "Jurisdiction → verified tool call → row count for every allowlisted state/local Socrata, CKAN, Tableau and Open Checkbook dataset.";
+
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      return {
+        resources: [
           {
-            type: "text" as const,
-            text: JSON.stringify(envelope, null, 2),
+            uri: DATA_MAP_URI,
+            name: DATA_MAP_NAME,
+            description: DATA_MAP_DESCRIPTION,
+            mimeType: "text/markdown",
           },
         ],
-        isError: true,
       };
-    }
-    try {
-      const raw = await runTool(name, args ?? {}, sam);
-      // A handler may return either its raw domain object OR a MetaBundle
-      // (via withMeta) carrying a partial `_meta`. Unwrap to `data` + finalize
-      // the `_meta` sibling. `data` is byte-identical either way.
-      const data = isMetaBundle(raw) ? raw.data : raw;
-      const _meta: ResponseMeta = isMetaBundle(raw)
-        ? buildMeta(raw.meta)
-        : synthesizeDefaultMeta(name, sam);
-      // Structured success envelope. Calling agent can rely on
-      // `ok: true` to know the payload is in `data`, and read `_meta`
-      // for completeness / provenance (see meta.ts).
-      const envelope = { ok: true as const, data, _meta };
-      return {
-        content: [
-          { type: "text" as const, text: JSON.stringify(envelope, null, 2) },
-        ],
-      };
-    } catch (err) {
-      // Structured error envelope. The agent can read `error.kind`
-      // and `error.retryable` to decide what to do next. Classification is
-      // centralized in `toToolError`, which maps a Zod input-validation failure
-      // (e.g. a value outside an enum, or a limit above the max) to a
-      // NON-retryable `invalid_input` with readable field-level issues — never a
-      // generic `unknown` carrying Zod's raw JSON dump.
-      const error = toToolError(err, name);
-      // PULL-only feedback loop (feedback.ts): attach a PREFILLED GitHub issue URL
-      // ONLY for the two "something may be broken" kinds — schema_drift (the
-      // upstream changed shape) and upstream_unavailable (a possible moved/broken
-      // endpoint). Carries only tool + kind + version (no args/PII). The 429 and
-      // invalid_input/not_found envelopes stay byte-identical (no `report`).
-      feedback.maybeAttachReport(error, name, SERVER_VERSION);
-      const envelope = { ok: false as const, error };
-      return {
-        content: [
-          { type: "text" as const, text: JSON.stringify(envelope, null, 2) },
-        ],
-        isError: true,
-      };
-    }
-  });
+    });
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+    server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
+      const { uri } = req.params;
+      if (uri !== DATA_MAP_URI) {
+        throw new Error(`Unknown resource: ${uri}`);
+      }
+      return {
+        contents: [
+          {
+            uri: DATA_MAP_URI,
+            mimeType: "text/markdown",
+            text: renderDataMapMarkdown(),
+          },
+        ],
+      };
+    });
+    // ── end MCP Resources ──────────────────────────────────────────────────
+
+    server.setRequestHandler(CallToolRequestSchema, async (req) => {
+      const { name, arguments: args } = req.params;
+      // Check if the tool exists but is not loaded in the current toolset profile.
+      const knownEntry = TOOLS.find((t) => t.name === name);
+      if (knownEntry && !loadedToolNames.has(name)) {
+        // B3: suggest the union of current sets + the needed set, so the user's
+        // existing profile is not silently dropped.
+        const envelope = toolNotLoadedEnvelope(name, tsResult.sets);
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify(envelope, null, 2),
+            },
+          ],
+          isError: true,
+        };
+      }
+      try {
+        const raw = await runTool(name, args ?? {}, sam);
+        // A handler may return either its raw domain object OR a MetaBundle
+        // (via withMeta) carrying a partial `_meta`. Unwrap to `data` + finalize
+        // the `_meta` sibling. `data` is byte-identical either way.
+        const data = isMetaBundle(raw) ? raw.data : raw;
+        const _meta: ResponseMeta = isMetaBundle(raw)
+          ? buildMeta(raw.meta)
+          : synthesizeDefaultMeta(name, sam);
+        // Structured success envelope. Calling agent can rely on
+        // `ok: true` to know the payload is in `data`, and read `_meta`
+        // for completeness / provenance (see meta.ts).
+        const envelope = { ok: true as const, data, _meta };
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify(envelope, null, 2) },
+          ],
+        };
+      } catch (err) {
+        // Structured error envelope. The agent can read `error.kind`
+        // and `error.retryable` to decide what to do next. Classification is
+        // centralized in `toToolError`, which maps a Zod input-validation failure
+        // (e.g. a value outside an enum, or a limit above the max) to a
+        // NON-retryable `invalid_input` with readable field-level issues — never a
+        // generic `unknown` carrying Zod's raw JSON dump.
+        const error = toToolError(err, name);
+        // PULL-only feedback loop (feedback.ts): attach a PREFILLED GitHub issue URL
+        // ONLY for the two "something may be broken" kinds — schema_drift (the
+        // upstream changed shape) and upstream_unavailable (a possible moved/broken
+        // endpoint). Carries only tool + kind + version (no args/PII). The 429 and
+        // invalid_input/not_found envelopes stay byte-identical (no `report`).
+        feedback.maybeAttachReport(error, name, SERVER_VERSION);
+        const envelope = { ok: false as const, error };
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify(envelope, null, 2) },
+          ],
+          isError: true,
+        };
+      }
+    });
+
+    return server;
+  };
+
   const loadedCount = loadedToolNames.size;
   const profileNote = isAllTools
     ? `${loadedCount} tools`
     : `${loadedCount}/${TOOLS.length} tools, toolsets: ${tsResult.sets.join(",")}`;
-  console.error(`[mcp-sam-gov] v${SERVER_VERSION} listening on stdio (${profileNote}).`);
+
+  const transportMode = (process.env.MCP_TRANSPORT ?? "stdio").trim().toLowerCase();
+  if (transportMode === "stdio") {
+    const server = createMcpServer();
+    await server.connect(new StdioServerTransport());
+    console.error(`[mcp-sam-gov] v${SERVER_VERSION} listening on stdio (${profileNote}).`);
+  } else if (transportMode === "http") {
+    await startHttpServer(createMcpServer, profileNote);
+  } else {
+    throw new Error(`MCP_TRANSPORT must be 'stdio' or 'http'; received '${transportMode}'.`);
+  }
+
   // Fire-and-forget, opt-out, fail-silent update notice (STDERR only, never stdout).
   // Deliberately NOT awaited: it must never delay or affect the server (update-check.ts).
   void checkForUpdate(SERVER_VERSION);
+}
+
+type HttpSession = {
+  server: Server;
+  transport: StreamableHTTPServerTransport;
+};
+
+function parseCsvEnv(value: string | undefined, fallback: string[]): string[] {
+  const parsed = value
+    ?.split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return parsed && parsed.length > 0 ? parsed : fallback;
+}
+
+function jsonRpcHttpError(res: ExpressResponse, status: number, message: string): void {
+  res.status(status).json({
+    jsonrpc: "2.0",
+    error: { code: -32000, message },
+    id: null,
+  });
+}
+
+async function startHttpServer(
+  createMcpServer: () => Server,
+  profileNote: string,
+): Promise<void> {
+  const host = process.env.MCP_HTTP_HOST?.trim() || "127.0.0.1";
+  const rawPort = process.env.MCP_HTTP_PORT?.trim() || "3000";
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`MCP_HTTP_PORT must be an integer from 0 to 65535; received '${rawPort}'.`);
+  }
+
+  const allowedHosts = parseCsvEnv(process.env.MCP_HTTP_ALLOWED_HOSTS, [
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+  ]);
+  const allowedOrigins = parseCsvEnv(process.env.MCP_HTTP_ALLOWED_ORIGINS, []);
+  const app = createMcpExpressApp({ host, allowedHosts });
+  const sessions = new Map<string, HttpSession>();
+
+  const findSession = (req: ExpressRequest, res: ExpressResponse): HttpSession | undefined => {
+    const header = req.headers["mcp-session-id"];
+    const sessionId = Array.isArray(header) ? header[0] : header;
+    if (!sessionId) {
+      jsonRpcHttpError(res, 400, "Missing MCP session ID.");
+      return undefined;
+    }
+    const session = sessions.get(sessionId);
+    if (!session) {
+      jsonRpcHttpError(res, 404, "Unknown or expired MCP session.");
+      return undefined;
+    }
+    return session;
+  };
+
+  const handlePost = async (req: ExpressRequest, res: ExpressResponse): Promise<void> => {
+    const header = req.headers["mcp-session-id"];
+    const sessionId = Array.isArray(header) ? header[0] : header;
+    if (sessionId) {
+      const session = findSession(req, res);
+      if (session) await session.transport.handleRequest(req, res, req.body);
+      return;
+    }
+
+    if (!isInitializeRequest(req.body)) {
+      jsonRpcHttpError(res, 400, "An initialize request is required to create a session.");
+      return;
+    }
+
+    let session: HttpSession | undefined;
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: randomUUID,
+      allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : undefined,
+      enableDnsRebindingProtection: true,
+      onsessioninitialized: (sessionId) => {
+        if (session) sessions.set(sessionId, session);
+      },
+      onsessionclosed: async (sessionId) => {
+        const active = sessions.get(sessionId);
+        sessions.delete(sessionId);
+        if (active) await active.server.close();
+      },
+    });
+    const server = createMcpServer();
+    session = { server, transport };
+    transport.onerror = (error) => {
+      console.error("[mcp-sam-gov] HTTP transport error:", error);
+    };
+
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+      if (!transport.sessionId) {
+        await transport.close();
+        await server.close();
+      }
+    } catch (error) {
+      console.error("[mcp-sam-gov] HTTP request failed:", error);
+      if (!res.headersSent) jsonRpcHttpError(res, 500, "Internal server error.");
+      if (transport.sessionId) sessions.delete(transport.sessionId);
+      await transport.close();
+      await server.close();
+    }
+  };
+
+  app.post("/mcp", (req, res) => {
+    void handlePost(req, res).catch((error) => {
+      console.error("[mcp-sam-gov] HTTP POST handler failed:", error);
+      if (!res.headersSent) jsonRpcHttpError(res, 500, "Internal server error.");
+    });
+  });
+  app.get("/mcp", (req, res) => {
+    const session = findSession(req, res);
+    if (!session) return;
+    void session.transport.handleRequest(req, res).catch((error) => {
+      console.error("[mcp-sam-gov] HTTP GET handler failed:", error);
+      if (!res.headersSent) jsonRpcHttpError(res, 500, "Internal server error.");
+    });
+  });
+  app.delete("/mcp", (req, res) => {
+    const session = findSession(req, res);
+    if (!session) return;
+    void session.transport.handleRequest(req, res).catch((error) => {
+      console.error("[mcp-sam-gov] HTTP DELETE handler failed:", error);
+      if (!res.headersSent) jsonRpcHttpError(res, 500, "Internal server error.");
+    });
+  });
+
+  const httpServer = app.listen(port, host);
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once("listening", resolve);
+    httpServer.once("error", reject);
+  });
+
+  const address = httpServer.address();
+  const actualPort = typeof address === "object" && address ? address.port : port;
+  console.error(
+    `[mcp-sam-gov] v${SERVER_VERSION} listening on http://${host}:${actualPort}/mcp (${profileNote}).`,
+  );
+
+  let shuttingDown = false;
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[mcp-sam-gov] received ${signal}; closing HTTP sessions.`);
+    void (async () => {
+      const active = [...sessions.values()];
+      sessions.clear();
+      await Promise.all(
+        active.map(async ({ server, transport }) => {
+          await transport.close().catch((error) => {
+            console.error("[mcp-sam-gov] failed to close HTTP transport:", error);
+          });
+          await server.close().catch((error) => {
+            console.error("[mcp-sam-gov] failed to close MCP session:", error);
+          });
+        }),
+      );
+      httpServer.close((error) => {
+        if (error) {
+          console.error("[mcp-sam-gov] HTTP server shutdown failed:", error);
+          process.exitCode = 1;
+        }
+      });
+    })();
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
 /**
