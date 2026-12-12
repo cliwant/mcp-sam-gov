@@ -17,7 +17,7 @@
  * The agent can then decide: retry now, retry later, or surface
  * the error to the user with appropriate framing.
  */
-import { ZodError } from "zod";
+import { ZodError } from "zod/v3";
 const RATE_LIMIT_DEFAULT_SECONDS = 30;
 export class ToolErrorCarrier extends Error {
     toolError;

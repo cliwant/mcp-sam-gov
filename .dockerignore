@@ -1,0 +1,17 @@
+.git
+.github
+node_modules
+dist
+coverage
+.nyc_output
+test-fixtures
+*.log
+*.tsbuildinfo
+*.mcpb
+.env
+.env.*
+!.env.example
+*-test.mjs
+docs/research
+marketing
+.local-marketing

@@ -12,11 +12,11 @@
  *   - Continue        (continue config)
  *   - Gemini CLI      (~/.gemini/settings.json)
  *
- * Transport: stdio JSON-RPC. Auth: zero (pass SAM_GOV_API_KEY env
- * var to unlock higher SAM.gov rate limits + archives older than
- * ~12 months — optional).
+ * Transport: stdio by default, or optional Streamable HTTP for remote clients.
+ * Auth: none built in (pass SAM_GOV_API_KEY env var to unlock higher SAM.gov
+ * rate limits + archives older than ~12 months — optional).
  */
-import { z } from "zod";
+import { z } from "zod/v3";
 import { SamGovClient } from "./sam-gov/index.js";
 type ToolDef = {
     name: string;

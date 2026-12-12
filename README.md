@@ -163,6 +163,88 @@ Then point your host config at the absolute path:
 }
 ```
 
+### 🐳 Path 5 — Docker with remote Streamable HTTP
+
+Build the image from this repository:
+
+```bash
+docker build -t mcp-sam-gov:local .
+```
+
+Create an env file outside the repository for API keys and the hostname accepted
+by the MCP endpoint. `.env` files are excluded from the Docker build context.
+
+```dotenv
+MCP_HTTP_ALLOWED_HOSTS=mcp.example.com,localhost,127.0.0.1
+# Request/tool summaries are logged at info by default. Set debug for HTTP details.
+MCP_LOG_LEVEL=info
+# Optional Origin allowlist; browser clients also need CORS headers from the proxy.
+MCP_HTTP_ALLOWED_ORIGINS=https://client.example.com
+SAM_GOV_API_KEY=your-key
+```
+
+Run the HTTP server on the Docker host's loopback interface:
+
+```bash
+docker run --rm --name mcp-sam-gov \
+  --publish 127.0.0.1:3000:3000 \
+  --env-file /absolute/path/mcp-sam-gov.env \
+  mcp-sam-gov:local
+```
+
+The container listens on `http://0.0.0.0:3000/mcp`. Put a trusted TLS and
+authentication reverse proxy in front of it, or restrict access to a private
+VPN. The example publishes the container port only on loopback so a proxy on
+the same host can forward `https://mcp.example.com/mcp` to it. This server does
+not implement OAuth or other application authentication in this mode; do not
+expose the endpoint directly to the public internet.
+
+Configure a remote MCP client that supports Streamable HTTP with the HTTPS URL
+`https://mcp.example.com/mcp`. Host-specific remote server configuration varies
+by client. To use HTTP without Docker, set `MCP_TRANSPORT=http` and configure
+`MCP_HTTP_HOST`, `MCP_HTTP_PORT`, and `MCP_HTTP_ALLOWED_HOSTS`; stdio remains the
+default for local process-based clients. `MCP_HTTP_ALLOWED_ORIGINS` checks the
+request's Origin header; browser-based clients also require matching CORS
+headers from the reverse proxy.
+
+The server writes structured request logs to stderr, which Docker collects.
+`MCP_LOG_LEVEL` defaults to `info` and records each MCP tool call's tool name,
+success/error outcome, duration, and safe error category. Set it to `debug` to
+also record HTTP method, route, status, MCP method, and tool name. Neither level
+records tool arguments, results, request headers, or client IP addresses. View
+the records with `docker logs -f mcp-sam-gov`.
+
+To connect this private HTTP endpoint to ChatGPT or Dot without publishing it,
+see the [OpenAI Secure MCP Tunnel runbook](docs/openai-secure-mcp-tunnel-runbook.md).
+
+---
+
+## Future Enhancements
+
+The Docker and HTTP support is an initial single-process deployment path. These
+items remain future work for production deployments:
+
+### Security
+
+- Add MCP OAuth 2.1 resource-server support with per-client identity, audience
+  validation, scopes, and token revocation. Until then, use an authenticated
+  TLS reverse proxy or private VPN.
+- Add per-client rate and concurrency limits, explicit request-size/time limits,
+  and audited Host/Origin/CORS policies for the client types being served.
+- Integrate managed secret storage and rotation for upstream API keys, with
+  credential-redacted access logs.
+- Automate base-image and dependency scanning, SBOM generation, and signed image
+  provenance.
+
+### Scalability and operations
+
+- Externalize MCP session and event state, or add a stateless HTTP mode, before
+  running multiple replicas; the initial HTTP mode keeps sessions in memory.
+- Add load-balancer session routing or resumable shared sessions, plus explicit
+  backpressure and per-source concurrency budgets.
+- Add liveness/readiness checks, metrics and tracing, graceful session draining,
+  and capacity-based scaling.
+
 ---
 
 ## Host configurations
@@ -895,7 +977,7 @@ client code lives in `src/sam-gov/`, `src/usaspending.ts`,
 
 ## Privacy Policy
 
-This server runs **locally** and **collects nothing** — no telemetry, no analytics, no accounts. Your prompts and results are processed in memory on your machine and are never sent to Cliwant. Each tool calls the relevant official government API directly over HTTPS; optional API keys stay in your local environment and are sent only to that source. See the full [Privacy Policy](./PRIVACY.md) (contact: seungdo.keum@cliwant.com).
+This server **collects nothing** — no telemetry, no analytics, no accounts. In stdio mode, prompts and results are processed in the machine running the client; in HTTP mode, they are processed in memory on the server you configure. They are never sent to Cliwant. Each tool calls the relevant official government API directly over HTTPS; optional API keys stay in the server's environment and are sent only to that source. See the full [Privacy Policy](./PRIVACY.md) (contact: seungdo.keum@cliwant.com).
 
 ## License
 
