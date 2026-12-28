@@ -1,0 +1,46 @@
+{
+  "asOf": "2026-12-28T06:33:57.602Z",
+  "source": "api.fiscaldata.treasury.gov /v2/accounting/od/debt_to_penny (latest)",
+  "license": "us-government-work",
+  "accessLevel": "public",
+  "data": {
+    "data": [
+      {
+        "record_date": "2026-12-23",
+        "tot_pub_debt_out_amt": "40833934536082.87",
+        "debt_held_public_amt": "33053726903343.55",
+        "intragov_hold_amt": "7780207632739.32"
+      }
+    ],
+    "meta": {
+      "count": 1,
+      "labels": {
+        "record_date": "Record Date",
+        "tot_pub_debt_out_amt": "Total Public Debt Outstanding",
+        "debt_held_public_amt": "Debt Held by the Public",
+        "intragov_hold_amt": "Intragovernmental Holdings"
+      },
+      "dataTypes": {
+        "record_date": "DATE",
+        "tot_pub_debt_out_amt": "CURRENCY",
+        "debt_held_public_amt": "CURRENCY",
+        "intragov_hold_amt": "CURRENCY"
+      },
+      "dataFormats": {
+        "record_date": "YYYY-MM-DD",
+        "tot_pub_debt_out_amt": "$10.20",
+        "debt_held_public_amt": "$10.20",
+        "intragov_hold_amt": "$10.20"
+      },
+      "total-count": 8461,
+      "total-pages": 8461
+    },
+    "links": {
+      "self": "&page%5Bnumber%5D=1&page%5Bsize%5D=1",
+      "first": "&page%5Bnumber%5D=1&page%5Bsize%5D=1",
+      "prev": null,
+      "next": "&page%5Bnumber%5D=2&page%5Bsize%5D=1",
+      "last": "&page%5Bnumber%5D=8461&page%5Bsize%5D=1"
+    }
+  }
+}
